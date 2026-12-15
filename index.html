@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plex links for VLC</title>
+<style>
+:root{--bg:#fbfaf8;--fg:#1c1b19;--mut:#6c6a64;--card:#f1efea;--acc:#b97a00;--bd:#dad7cf;--btn:#e5a00d}
+@media(prefers-color-scheme:dark){:root{--bg:#161513;--fg:#ecebe7;--mut:#9b988f;--card:#211f1c;--acc:#e5a00d;--bd:#36332e}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:880px;padding:20px 16px 60px;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+h1{font-size:22px;margin:0 0 4px}
+.mut{color:var(--mut);font-size:13px;margin:2px 0}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:10px 14px;margin:10px 0}
+input,button{font:inherit;padding:7px 11px;border-radius:6px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)}
+input{width:100%;margin:4px 0}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button.p{background:var(--btn);border-color:var(--btn);color:#1c1b19;font-weight:600}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+.row input{flex:1;min-width:180px;width:auto;margin:0}
+.grow{flex:1;min-width:0}
+.item{padding:9px 0;border-top:1px solid var(--bd);display:flex;gap:8px;align-items:flex-start}
+.item:first-child{border-top:0}
+a.l{color:var(--acc);cursor:pointer;text-decoration:underline}
+.err{color:#d23b3b;border-color:#d23b3b}
+</style>
+</head>
+<body>
+<h1>Plex links for VLC</h1>
+<p class="mut">Browse a server and copy direct stream URLs. Every URL contains your Plex token, so treat it like a password.</p>
+<div id="app"></div>
+<script>
+const $=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e};
+let CID;try{CID=localStorage.plexCid||(localStorage.plexCid=crypto.randomUUID())}catch{CID=crypto.randomUUID()}
+const H={Accept:'application/json','X-Plex-Client-Identifier':CID,'X-Plex-Product':'Plex Links','X-Plex-Version':'1.0','X-Plex-Platform':'Web'};
+const app=document.getElementById('app');
+let base,tok,trail=[];
+
+const get=async(u,t)=>{const r=await fetch(u,{headers:t?{...H,'X-Plex-Token':t}:H});if(!r.ok)throw new Error(r.status+' '+r.statusText+' ('+u.split('?')[0]+')');return r.json()};
+const A=p=>get(base+p,tok);
+const err=e=>{const d=$('div',{className:'card err'},String(e.message||e));app.prepend(d);setTimeout(()=>d.remove(),9000)};
+const safe=f=>(...a)=>f(...a).catch(err);
+const pad=n=>String(n||0).padStart(2,'0');
+const isLeaf=m=>['movie','episode','track','clip'].includes(m.type);
+const label=m=>m.type==='episode'?`${m.grandparentTitle||''} S${pad(m.parentIndex)}E${pad(m.index)}, ${m.title}`
+  :m.type==='track'?`${m.grandparentTitle||''}, ${m.title}`:m.title+(m.year?` (${m.year})`:'');
+const fileUrl=(p,dl)=>`${base}${p.key}?${dl?'download=1&':''}X-Plex-Token=${tok}`;
+const copy=async i=>{try{await navigator.clipboard.writeText(i.value)}catch{i.select();document.execCommand('copy')}};
+const dlFile=(n,txt)=>$('a',{href:URL.createObjectURL(new Blob([txt],{type:'audio/x-mpegurl'})),download:n}).click();
+
+async function m3u(items){
+  const lines=await Promise.all(items.map(async m=>{
+    const md=(m.Media||(await A(m.key)).MediaContainer.Metadata[0].Media||[])[0];
+    return md?`#EXTINF:${Math.round((m.duration||0)/1000)},${label(m)}\n${fileUrl(md.Part[0])}`:'';
+  }));
+  return '#EXTM3U\n'+lines.filter(Boolean).join('\n')+'\n';
+}
+
+function login(){
+  base=tok=null;
+  const t=$('input',{placeholder:'Plex token, or a pasted View XML link'});
+  const u=$('input',{placeholder:'Server URL (optional), e.g. http://192.168.1.10:32400'});
+  app.replaceChildren($('div',{className:'card'},
+    $('div',{className:'row'},$('button',{className:'p',textContent:'Sign in with Plex',onclick:plexAuth})),
+    $('p',{className:'mut'},'Or paste a token, or the whole link from Plex Web’s View XML page, which also fills in the server. A server URL skips the lookup on plex.tv.'),
+    t,u,$('div',{className:'row'},$('button',{textContent:'Use token',onclick:()=>{const v=t.value.trim(),m=v.match(/X-Plex-Token=([^&\s]+)/),o=v.match(/^https?:\/\/[^\/\s]+/);if(v)start(m?m[1]:v,u.value.trim()||(m&&o&&!/\/\/(app\.)?plex\.tv/.test(o[0])?o[0]:''))}}))));
+}
+
+const authUrl=(pin,fwd)=>'https://app.plex.tv/auth#?'+new URLSearchParams({clientID:CID,code:pin.code,...(fwd?{forwardUrl:fwd}:{}),'context[device][product]':'Plex Links'});
+async function waitPin(id,code,w,tries=150){
+  for(let i=0;i<tries;i++){
+    const p=await get(`https://plex.tv/api/v2/pins/${id}?code=${code}`);
+    if(p.authToken){if(w)w.close();return start(p.authToken)}
+    await new Promise(r=>setTimeout(r,2000));
+  }
+  throw new Error('Sign-in was not completed. Try again.');
+}
+async function plexAuth(){
+  const same=location.protocol!=='file:';
+  const w=same?null:window.open('','plexauth','width=600,height=720');
+  if(!same&&!w)return err(new Error('The sign-in popup was blocked. Allow pop-ups for this page, or paste a token instead.'));
+  try{
+    const pin=await (await fetch('https://plex.tv/api/v2/pins?strong=true',{method:'POST',headers:H})).json();
+    if(same){localStorage.plexPin=JSON.stringify({id:pin.id,code:pin.code});location.href=authUrl(pin,location.href.split('#')[0]);return}
+    w.location=authUrl(pin);
+    await waitPin(pin.id,pin.code,w);
+  }catch(e){if(w)w.close();err(e)}
+}
+
+async function start(token,url){
+  try{
+    if(url){base=url.replace(/\/+$/,'');tok=token;return libs()}
+    const d=await get('https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1',token);
+    const s=d.filter(x=>(x.provides||'').includes('server'));
+    app.replaceChildren($('b',{},'Choose a server'));
+    s.forEach(x=>app.append($('div',{className:'card row'},
+      $('span',{className:'grow'},x.name+(x.owned?'':' (shared with you)')),
+      $('button',{textContent:'Open',onclick:safe(()=>pick(x,token))}))));
+    if(!s.length)app.append($('p',{},'No servers found on this account.'));
+  }catch(e){login();err(e)}
+}
+
+async function pick(s,acct){
+  tok=s.accessToken||acct;
+  const https=location.protocol==='https:';
+  const cs=s.connections.filter(c=>!https||c.protocol==='https');
+  const probe=c=>{const ac=new AbortController();setTimeout(()=>ac.abort(),6000);
+    return fetch(c.uri+'/identity',{headers:H,signal:ac.signal}).then(r=>{if(!r.ok)throw 0;return c.uri.replace(/\/$/,'')})};
+  try{
+    base=await Promise.any(cs.filter(c=>!c.relay).map(probe)).catch(()=>Promise.any(cs.filter(c=>c.relay).map(probe)));
+  }catch{
+    throw new Error('This browser couldn’t reach the server. It may be blocked by CORS or mixed content, or the server is off the network. Try pasting the server URL with your token.');
+  }
+  libs();
+}
+
+function libs(){trail=[{title:'Libraries',path:'/library/sections'}];render(trail[0])}
+const go=e=>{trail.push(e);render(e)};
+const back=()=>{trail.pop();render(trail[trail.length-1])};
+
+async function render(e){
+  try{
+    const d=(await A(e.path)).MediaContainer,items=d.Metadata||d.Directory||[],leaves=items.filter(isLeaf);
+    const head=$('div',{className:'row'}),tools=$('div',{className:'row'}),list=$('div',{className:'card'});
+    if(trail.length>1)head.append($('button',{textContent:'Back',onclick:back}));
+    head.append($('b',{className:'grow'},trail.map(t=>t.title).join(' / ')),$('button',{textContent:'Sign out',onclick:login}));
+    const q=$('input',{placeholder:'Filter this list',oninput:()=>[...list.children].forEach(r=>r.hidden=!r.dataset.t.includes(q.value.toLowerCase()))});
+    if(leaves.length)tools.append($('button',{textContent:`Download .m3u of these ${leaves.length}`,onclick:safe(async()=>dlFile('playlist.m3u',await m3u(leaves)))}));
+    if(e.path.endsWith('/children'))tools.append($('button',{textContent:'Download .m3u of everything inside',onclick:safe(async()=>{
+      const r=(await A(e.path.replace(/children$/,'allLeaves'))).MediaContainer.Metadata||[];dlFile('playlist.m3u',await m3u(r))})}));
+    items.forEach(m=>list.append(row(m)));
+    if(!items.length)list.append('Nothing here.');
+    app.replaceChildren(head,tools,q,list);
+  }catch(x){err(x)}
+}
+
+function row(m){
+  const r=$('div',{className:'item'}),i=$('div',{className:'grow'});
+  r.dataset.t=label(m).toLowerCase();
+  if(isLeaf(m)){
+    const panel=$('div');
+    i.append($('div',{},label(m)),panel);
+    r.append(i,$('button',{textContent:'Links',onclick:safe(async()=>{
+      if(panel.hasChildNodes())return panel.replaceChildren();
+      const media=m.Media||(await A(m.key)).MediaContainer.Metadata[0].Media||[];
+      media.forEach(v=>{
+        const p=v.Part[0],inp=$('input',{readOnly:true,value:fileUrl(p),onfocus:()=>inp.select()});
+        const info=[v.videoResolution,v.container,(p.size/1e9).toFixed(2)+' GB'].filter(Boolean).join(', ');
+        panel.append($('div',{className:'mut'},info+': '+(p.file||'').split(/[\\/]/).pop()),
+          $('div',{className:'row'},inp,
+            $('button',{className:'p',textContent:'Open in VLC',onclick:()=>{location.href='vlc-x-callback://x-callback-url/stream?url='+encodeURIComponent(fileUrl(p))}}),
+            $('button',{textContent:'Copy',onclick:()=>copy(inp)}),
+            $('a',{className:'l',href:fileUrl(p,1),textContent:'Download'}),
+            $('a',{className:'l',textContent:'.m3u',onclick:safe(async()=>dlFile(label(m)+'.m3u',await m3u([{...m,Media:[v]}])))})));
+      });
+    })}));
+  }else{
+    const path=m.key.startsWith('/')?m.key:`/library/sections/${m.key}/all`;
+    i.append($('a',{className:'l',textContent:m.title,onclick:()=>go({title:m.title,path})}));
+    r.append(i);
+  }
+  return r;
+}
+login();
+try{const pend=JSON.parse(localStorage.plexPin||'null');localStorage.removeItem('plexPin');
+  if(pend)waitPin(pend.id,pend.code,null,5).catch(err)}catch{}
+</script>
+</body>
+</html>
